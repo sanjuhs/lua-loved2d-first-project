@@ -1,625 +1,1043 @@
--- Autobattler Prototype - Walking Circle Demo
--- Use WASD or Arrow Keys to move
+-- Onmyoji: Spirit Tamer
+-- An Onmyoji-themed autobattler game
+-- Defeat spirits, tame them, build your army of supernatural allies!
 
--- Color palette (warm retro arcade vibe)
-local colors = {
-    bg1 = {0.12, 0.11, 0.18},      -- Deep purple-black
-    bg2 = {0.18, 0.16, 0.24},      -- Lighter purple
-    player = {0.98, 0.36, 0.35},   -- Coral red
-    playerGlow = {1.0, 0.5, 0.4, 0.3}, -- Glow effect
-    accent = {0.4, 0.9, 0.8},      -- Cyan accent
-    shadow = {0, 0, 0, 0.3},
-    -- Obstacle colors (wooden/earthy)
-    obstacle = {0.45, 0.28, 0.15},      -- Dark wood brown
-    obstacleDark = {0.32, 0.2, 0.1},    -- Darker edge
-    obstacleLight = {0.58, 0.38, 0.2},  -- Highlight
-    obstacleAccent = {0.35, 0.22, 0.1}  -- Wood grain
-}
+-- Add src folder to require path
+package.path = package.path .. ";./src/?.lua"
 
--- World settings (bigger map!)
-local world = {
-    width = 2048,
-    height = 1536,
-    tileSize = 64
+-- Load modules
+local Config = require("src.config")
+local Entities = require("src.entities")
+local Colors = require("src.colors")
+local Utils = require("src.utils")
+local World = require("src.world")
+local Combat = require("src.combat")
+
+-- Game state
+local game = {
+    time = 0,
+    stats = {
+        kills = 0,
+        armySize = 0
+    }
 }
 
 -- Camera
 local camera = {
     x = 0,
     y = 0,
-    smoothing = 5  -- How quickly camera follows player
+    smoothing = Config.camera.smoothing
 }
 
--- Player entity (spawn in safe area - top left corner is clear)
+-- Player
 local player = {
-    x = 100,
-    y = 100,
-    radius = 28,
-    collisionRadius = 22,  -- Smaller radius for collision (allows squeezing through gaps)
-    speed = 280,
+    x = Config.player.startX,
+    y = Config.player.startY,
+    radius = Config.player.radius,
+    collisionRadius = Config.player.collisionRadius,
+    speed = Config.player.speed,
+    hp = Config.player.hp,
+    maxHp = Config.player.maxHp,
+    damage = Config.player.damage,
+    attackTimer = 0,
+    attackCooldown = Config.player.attackCooldown,
+    isAlive = true,
+    isPlayer = true,
     bobOffset = 0,
-    trail = {}
+    trail = {},
+    -- Regeneration
+    lastDamageTime = 0,
+    regenRate = Config.player.regenRate,
+    regenDelay = Config.player.regenDelay
 }
 
--- Obstacles (brown squares the player can't pass through)
-local obstacles = {}
+-- Enemies, allies, and corpses
+local enemies = {}
+local allies = {}
+local corpses = {}  -- Dead enemies waiting to be revived
 
--- Animation time
-local time = 0
+-- Nearby corpse for revival prompt
+local nearbyCorpse = nil
 
--- Generate obstacles for the map
-function generateObstacles()
-    obstacles = {}
+-- Create an enemy from entity definition
+local function createEnemy(x, y, typeName)
+    local def = Entities.enemyTypes[typeName]
+    if not def then
+        print("Warning: Unknown enemy type: " .. typeName)
+        typeName = "zashiki_warashi"
+        def = Entities.enemyTypes[typeName]
+    end
     
-    -- Create some interesting obstacle patterns
-    local patterns = {
-        -- Scattered rocks/crates around the map
-        {x = 300, y = 200},
-        {x = 364, y = 200},
-        {x = 500, y = 400},
-        {x = 700, y = 300},
-        {x = 764, y = 300},
-        {x = 700, y = 364},
-        
-        -- A wall segment
-        {x = 900, y = 500},
-        {x = 964, y = 500},
-        {x = 1028, y = 500},
-        {x = 1092, y = 500},
-        
-        -- L-shaped corner
-        {x = 200, y = 700},
-        {x = 264, y = 700},
-        {x = 328, y = 700},
-        {x = 200, y = 764},
-        {x = 200, y = 828},
-        
-        -- Scattered in the middle area
-        {x = 600, y = 600},
-        {x = 800, y = 700},
-        {x = 1000, y = 800},
-        {x = 1200, y = 600},
-        
-        -- Another cluster
-        {x = 1400, y = 300},
-        {x = 1464, y = 300},
-        {x = 1400, y = 364},
-        {x = 1464, y = 364},
-        
-        -- Bottom area obstacles
-        {x = 400, y = 1000},
-        {x = 600, y = 1100},
-        {x = 800, y = 1000},
-        {x = 1000, y = 1100},
-        {x = 1200, y = 1000},
-        
-        -- Right side wall
-        {x = 1700, y = 600},
-        {x = 1700, y = 664},
-        {x = 1700, y = 728},
-        {x = 1700, y = 792},
-        {x = 1700, y = 856},
-        
-        -- Some more scattered
-        {x = 1500, y = 900},
-        {x = 1300, y = 1100},
-        {x = 500, y = 1200},
-        {x = 900, y = 1300},
-        {x = 1600, y = 1200},
-        
-        -- Top right area
-        {x = 1800, y = 200},
-        {x = 1864, y = 200},
-        {x = 1800, y = 264},
+    return {
+        x = x,
+        y = y,
+        radius = def.radius,
+        collisionRadius = def.collisionRadius,
+        speed = def.speed,
+        hp = def.hp,
+        maxHp = def.hp,
+        damage = def.damage,
+        attackTimer = 0,
+        attackCooldown = def.attackCooldown,
+        attackRange = def.attackRange or 50,
+        aggroRange = def.aggroRange,
+        isAlive = true,
+        type = typeName,
+        name = def.name,
+        color = def.color,
+        glowColor = def.glowColor or def.color,
+        bobOffset = 0,
+        bobPhase = math.random() * math.pi * 2,
+        state = "idle",
+        targetX = x,
+        targetY = y,
+        wanderTimer = 0,
+        -- Combat type
+        combatType = def.type,        -- "melee", "ranged", "hybrid", "boss"
+        damageType = def.damageType,  -- "single", "aoe"
+        aoeRadius = def.aoeRadius or 50,
+        meleeRange = def.meleeRange or def.attackRange or 50
     }
+end
+
+-- Create ally from defeated enemy (NOW USES PLAYER COLOR - RED!)
+local function createAlly(corpse)
+    local conv = Entities.allyConversion
     
-    for _, pos in ipairs(patterns) do
-        table.insert(obstacles, {
-            x = pos.x,
-            y = pos.y,
-            width = 64,
-            height = 64
-        })
+    return {
+        x = corpse.x,
+        y = corpse.y,
+        radius = corpse.radius * conv.radiusScale,
+        collisionRadius = corpse.collisionRadius * conv.radiusScale,
+        speed = conv.speedMatchPlayer and player.speed or (corpse.speed * Config.combat.allySpeedMultiplier),
+        hp = corpse.maxHp * conv.hpPercent,
+        maxHp = corpse.maxHp * conv.hpPercent,
+        damage = corpse.damage * conv.damagePercent,
+        attackTimer = 0,
+        attackCooldown = Config.combat.allyAttackCooldown,
+        attackRange = corpse.attackRange or 50,
+        isAlive = true,
+        baseColor = Colors.player,  -- Tamed = red!
+        originalType = corpse.type,
+        name = corpse.name,
+        bobOffset = 0,
+        bobPhase = math.random() * math.pi * 2,
+        -- Inherit combat properties
+        combatType = corpse.combatType or "melee",
+        damageType = corpse.damageType or "single",
+        aoeRadius = corpse.aoeRadius or 50,
+        meleeRange = corpse.meleeRange or 50
+    }
+end
+
+-- Create corpse from defeated enemy
+local function createCorpse(enemy)
+    return {
+        x = enemy.x,
+        y = enemy.y,
+        radius = enemy.radius,
+        collisionRadius = enemy.collisionRadius,
+        speed = enemy.speed,
+        maxHp = enemy.maxHp,
+        damage = enemy.damage,
+        attackRange = enemy.attackRange,
+        type = enemy.type,
+        name = enemy.name,
+        originalColor = enemy.color,
+        lifetime = Config.revival.corpseLifetime,
+        fadeAlpha = 1.0,
+        bobOffset = 0,
+        -- Combat properties to pass to ally
+        combatType = enemy.combatType,
+        damageType = enemy.damageType,
+        aoeRadius = enemy.aoeRadius,
+        meleeRange = enemy.meleeRange
+    }
+end
+
+-- Revive a corpse into an ally
+local function reviveCorpse(corpse)
+    local ally = createAlly(corpse)
+    table.insert(allies, ally)
+    game.stats.armySize = #allies
+    
+    -- Remove from corpses
+    for i, c in ipairs(corpses) do
+        if c == corpse then
+            table.remove(corpses, i)
+            break
+        end
     end
 end
 
-function love.load()
-    love.graphics.setBackgroundColor(colors.bg1)
-    love.graphics.setLineStyle("smooth")
+-- Find a valid spawn location (not too close to player or other groups)
+local function findSpawnLocation(existingLocations, minDistFromPlayer, minDistBetween)
+    local maxAttempts = 50
+    local margin = 100
     
-    -- Initialize trail
-    for i = 1, 12 do
-        table.insert(player.trail, {x = player.x, y = player.y, alpha = 0})
-    end
-    
-    -- Generate the obstacles
-    generateObstacles()
-    
-    -- Make sure player isn't stuck in any obstacle
-    unstickPlayer()
-    
-    -- Center camera on player initially
-    local w, h = love.graphics.getDimensions()
-    camera.x = player.x - w / 2
-    camera.y = player.y - h / 2
-end
-
--- Check circle-rectangle collision
-function circleRectCollision(cx, cy, radius, rx, ry, rw, rh)
-    -- Find the closest point on the rectangle to the circle center
-    local closestX = math.max(rx, math.min(cx, rx + rw))
-    local closestY = math.max(ry, math.min(cy, ry + rh))
-    
-    -- Calculate distance from circle center to closest point
-    local distX = cx - closestX
-    local distY = cy - closestY
-    local distSquared = distX * distX + distY * distY
-    
-    return distSquared < radius * radius, closestX, closestY, distX, distY
-end
-
--- Check if player is stuck inside any obstacle and push them out
-function unstickPlayer()
-    local maxIterations = 10  -- Prevent infinite loops
-    local iterations = 0
-    local wasStuck = false
-    local cr = player.collisionRadius
-    
-    repeat
-        local stuck = false
-        iterations = iterations + 1
+    for attempt = 1, maxAttempts do
+        local x = margin + math.random() * (Config.world.width - margin * 2)
+        local y = margin + math.random() * (Config.world.height - margin * 2)
         
-        for _, obs in ipairs(obstacles) do
-            local colliding, closestX, closestY, distX, distY = circleRectCollision(
-                player.x, player.y, cr,
-                obs.x, obs.y, obs.width, obs.height
+        -- Check distance from player spawn
+        local distFromPlayer = Utils.distance(x, y, Config.player.startX, Config.player.startY)
+        if distFromPlayer < minDistFromPlayer then
+            goto continue
+        end
+        
+        -- Check distance from other spawn locations
+        local valid = true
+        for _, loc in ipairs(existingLocations) do
+            if Utils.distance(x, y, loc.x, loc.y) < minDistBetween then
+                valid = false
+                break
+            end
+        end
+        
+        if valid then
+            return x, y
+        end
+        
+        ::continue::
+    end
+    
+    -- Fallback to random location
+    return margin + math.random() * (Config.world.width - margin * 2),
+           margin + math.random() * (Config.world.height - margin * 2)
+end
+
+-- Spawn all enemies in groups
+local function spawnEnemies()
+    enemies = {}
+    local spawnLocations = {}
+    local config = Entities.spawnConfig
+    
+    -- Spawn each enemy type in groups
+    for typeName, groupCount in pairs(config.groupCounts) do
+        local def = Entities.enemyTypes[typeName]
+        if not def then
+            print("Warning: Unknown enemy type in spawn config: " .. typeName)
+            goto nextType
+        end
+        
+        for g = 1, groupCount do
+            -- Find spawn location for this group
+            local groupX, groupY = findSpawnLocation(
+                spawnLocations,
+                config.minDistanceFromSpawn,
+                config.minDistanceBetweenGroups
             )
+            table.insert(spawnLocations, {x = groupX, y = groupY})
             
-            if colliding then
-                stuck = true
-                wasStuck = true
-                local dist = math.sqrt(distX * distX + distY * distY)
+            -- Determine group size
+            local minSize = def.groupSize[1]
+            local maxSize = def.groupSize[2]
+            local groupSize = math.random(minSize, maxSize)
+            
+            -- Spawn enemies in the group
+            for i = 1, groupSize do
+                -- Spread enemies around the group center
+                local spreadRadius = math.min(50 + groupSize * 10, 150)
+                local angle = (i / groupSize) * math.pi * 2 + math.random() * 0.5
+                local dist = math.random() * spreadRadius
                 
-                if dist > 0.01 then
-                    -- Push the circle out along the collision normal
-                    local overlap = cr - dist + 1  -- +1 for safety margin
-                    player.x = player.x + (distX / dist) * overlap
-                    player.y = player.y + (distY / dist) * overlap
-                else
-                    -- Center is inside obstacle - push to nearest edge
-                    local pushX = obs.x + obs.width / 2 - player.x
-                    local pushY = obs.y + obs.height / 2 - player.y
-                    
-                    if math.abs(pushX) > math.abs(pushY) then
-                        if pushX > 0 then
-                            player.x = obs.x - cr - 1
-                        else
-                            player.x = obs.x + obs.width + cr + 1
-                        end
-                    else
-                        if pushY > 0 then
-                            player.y = obs.y - cr - 1
-                        else
-                            player.y = obs.y + obs.height + cr + 1
-                        end
-                    end
-                end
-                break  -- Recheck all obstacles after pushing
+                local ex = groupX + math.cos(angle) * dist
+                local ey = groupY + math.sin(angle) * dist
+                
+                -- Keep in bounds
+                ex = Utils.clamp(ex, 50, Config.world.width - 50)
+                ey = Utils.clamp(ey, 50, Config.world.height - 50)
+                
+                table.insert(enemies, createEnemy(ex, ey, typeName))
             end
         end
-    until not stuck or iterations >= maxIterations
-    
-    -- Keep player in world bounds after unsticking
-    player.x = math.max(cr, math.min(world.width - cr, player.x))
-    player.y = math.max(cr, math.min(world.height - cr, player.y))
-    
-    return wasStuck
-end
-
--- Reset player to safe spawn
-function resetPlayer()
-    player.x = 100
-    player.y = 100
-    -- Reset trail
-    for i = 1, #player.trail do
-        player.trail[i].x = player.x
-        player.trail[i].y = player.y
-        player.trail[i].alpha = 0
+        
+        ::nextType::
     end
+    
+    print("Spawned " .. #enemies .. " enemies in groups")
 end
 
--- Resolve collision - push circle out of rectangle
-function resolveCollision(newX, newY, radius, obstacle)
-    local colliding, closestX, closestY, distX, distY = circleRectCollision(
-        newX, newY, radius,
-        obstacle.x, obstacle.y, obstacle.width, obstacle.height
-    )
+-- Update player
+local function updatePlayer(dt)
+    if not player.isAlive then return end
     
-    if colliding then
-        local dist = math.sqrt(distX * distX + distY * distY)
-        if dist > 0 then
-            -- Push the circle out
-            local overlap = radius - dist
-            newX = newX + (distX / dist) * overlap
-            newY = newY + (distY / dist) * overlap
-        else
-            -- Circle center is inside rectangle, push out based on smallest overlap
-            local overlapLeft = (newX + radius) - obstacle.x
-            local overlapRight = (obstacle.x + obstacle.width) - (newX - radius)
-            local overlapTop = (newY + radius) - obstacle.y
-            local overlapBottom = (obstacle.y + obstacle.height) - (newY - radius)
-            
-            local minOverlap = math.min(overlapLeft, overlapRight, overlapTop, overlapBottom)
-            
-            if minOverlap == overlapLeft then
-                newX = obstacle.x - radius
-            elseif minOverlap == overlapRight then
-                newX = obstacle.x + obstacle.width + radius
-            elseif minOverlap == overlapTop then
-                newY = obstacle.y - radius
-            else
-                newY = obstacle.y + obstacle.height + radius
-            end
+    World.unstickEntity(player)
+    
+    -- Health regeneration (slow, after delay)
+    if player.hp < player.maxHp then
+        local timeSinceDamage = game.time - player.lastDamageTime
+        if timeSinceDamage >= player.regenDelay then
+            player.hp = math.min(player.maxHp, player.hp + player.regenRate * dt)
         end
     end
     
-    return newX, newY
-end
-
-function love.update(dt)
-    time = time + dt
-    local w, h = love.graphics.getDimensions()
-    
-    -- Safety check: push player out if somehow stuck in obstacle
-    unstickPlayer()
-    
-    -- Handle input
+    -- Input
     local dx, dy = 0, 0
+    if love.keyboard.isDown("w", "up") then dy = -1 end
+    if love.keyboard.isDown("s", "down") then dy = 1 end
+    if love.keyboard.isDown("a", "left") then dx = -1 end
+    if love.keyboard.isDown("d", "right") then dx = 1 end
     
-    if love.keyboard.isDown("w") or love.keyboard.isDown("up") then
-        dy = -1
-    end
-    if love.keyboard.isDown("s") or love.keyboard.isDown("down") then
-        dy = 1
-    end
-    if love.keyboard.isDown("a") or love.keyboard.isDown("left") then
-        dx = -1
-    end
-    if love.keyboard.isDown("d") or love.keyboard.isDown("right") then
-        dx = 1
-    end
-    
-    -- Normalize diagonal movement
     if dx ~= 0 and dy ~= 0 then
-        dx = dx * 0.7071
-        dy = dy * 0.7071
+        dx, dy = dx * 0.7071, dy * 0.7071
     end
     
-    -- Calculate new position
     local moving = dx ~= 0 or dy ~= 0
-    local moveX = dx * player.speed * dt
-    local moveY = dy * player.speed * dt
+    World.moveEntity(player, dx, dy, dt)
     
-    -- Use smaller collision radius for movement (allows squeezing through gaps)
-    local cr = player.collisionRadius
-    
-    -- Keep player in world bounds
-    local boundedX = math.max(cr, math.min(world.width - cr, player.x + moveX))
-    local boundedY = math.max(cr, math.min(world.height - cr, player.y + moveY))
-    
-    -- Try combined movement first (diagonal)
-    local canMoveBoth = true
+    -- Bob animation
     if moving then
-        for _, obs in ipairs(obstacles) do
-            local colliding = circleRectCollision(boundedX, boundedY, cr, obs.x, obs.y, obs.width, obs.height)
-            if colliding then
-                canMoveBoth = false
-                break
-            end
-        end
-    end
-    
-    if canMoveBoth and moving then
-        -- Can move diagonally - great!
-        player.x = boundedX
-        player.y = boundedY
+        player.bobOffset = math.sin(game.time * Config.visuals.playerBobSpeed) * Config.visuals.playerBobAmount
     else
-        -- Try each axis separately for wall sliding
-        -- First try X movement
-        local testX = math.max(cr, math.min(world.width - cr, player.x + moveX))
-        local canMoveX = true
-        for _, obs in ipairs(obstacles) do
-            local colliding = circleRectCollision(testX, player.y, cr, obs.x, obs.y, obs.width, obs.height)
-            if colliding then
-                canMoveX = false
-                break
-            end
-        end
-        
-        -- Then try Y movement (use new X position if X moved)
-        local baseX = canMoveX and testX or player.x
-        local testY = math.max(cr, math.min(world.height - cr, player.y + moveY))
-        local canMoveY = true
-        for _, obs in ipairs(obstacles) do
-            local colliding = circleRectCollision(baseX, testY, cr, obs.x, obs.y, obs.width, obs.height)
-            if colliding then
-                canMoveY = false
-                break
-            end
-        end
-        
-        -- Apply movement
-        if canMoveX then
-            player.x = testX
-        end
-        if canMoveY then
-            player.y = testY
-        end
+        player.bobOffset = player.bobOffset * 0.9 + math.sin(game.time * 3) * 1.5 * 0.1
     end
     
-    -- Bob animation when moving
-    if moving then
-        player.bobOffset = math.sin(time * 12) * 4
-    else
-        player.bobOffset = player.bobOffset * 0.9 + math.sin(time * 3) * 1.5 * 0.1
-    end
-    
-    -- Update trail (in world coordinates)
+    -- Update trail
     for i = #player.trail, 2, -1 do
         player.trail[i].x = player.trail[i-1].x
         player.trail[i].y = player.trail[i-1].y
         player.trail[i].alpha = (1 - i / #player.trail) * 0.4
     end
-    player.trail[1].x = player.x
-    player.trail[1].y = player.y
-    player.trail[1].alpha = 0.4
-    
-    -- Smooth camera follow
-    local targetCamX = player.x - w / 2
-    local targetCamY = player.y - h / 2
-    
-    camera.x = camera.x + (targetCamX - camera.x) * camera.smoothing * dt
-    camera.y = camera.y + (targetCamY - camera.y) * camera.smoothing * dt
-    
-    -- Clamp camera to world bounds
-    camera.x = math.max(0, math.min(world.width - w, camera.x))
-    camera.y = math.max(0, math.min(world.height - h, camera.y))
-end
-
-function love.draw()
-    local w, h = love.graphics.getDimensions()
-    
-    -- Apply camera transform
-    love.graphics.push()
-    love.graphics.translate(-camera.x, -camera.y)
-    
-    -- Draw checkered background (world space)
-    drawCheckerboard()
-    
-    -- Draw grid lines (subtle)
-    drawGridLines()
-    
-    -- Draw obstacles
-    drawObstacles()
-    
-    -- Draw player trail
-    drawTrail()
-    
-    -- Draw player shadow
-    love.graphics.setColor(colors.shadow)
-    love.graphics.circle("fill", player.x + 4, player.y + player.bobOffset + 6, player.radius * 0.9)
-    
-    -- Draw player glow
-    for i = 3, 1, -1 do
-        local glowAlpha = 0.15 / i
-        love.graphics.setColor(colors.playerGlow[1], colors.playerGlow[2], colors.playerGlow[3], glowAlpha)
-        love.graphics.circle("fill", player.x, player.y + player.bobOffset, player.radius + i * 8)
+    if #player.trail > 0 then
+        player.trail[1].x = player.x
+        player.trail[1].y = player.y
+        player.trail[1].alpha = 0.4
     end
     
-    -- Draw player body
-    love.graphics.setColor(colors.player)
-    love.graphics.circle("fill", player.x, player.y + player.bobOffset, player.radius)
+    -- Check for nearby corpses to revive
+    nearbyCorpse = nil
+    for _, corpse in ipairs(corpses) do
+        local dist = Utils.distance(player.x, player.y, corpse.x, corpse.y)
+        if dist <= Config.revival.reviveRange then
+            nearbyCorpse = corpse
+            break
+        end
+    end
     
-    -- Draw highlight on player
-    love.graphics.setColor(1, 1, 1, 0.4)
-    love.graphics.circle("fill", player.x - 8, player.y + player.bobOffset - 8, player.radius * 0.35)
+    -- Auto-attack
+    player.attackTimer = player.attackTimer - dt
+    if player.attackTimer <= 0 then
+        local target, dist = Combat.findNearestTarget(player.x, player.y, true, player, enemies, allies)
+        if target and dist <= Config.combat.attackRange then
+            Combat.createProjectile(player.x, player.y, target.x, target.y, player.damage, true, Colors.player)
+            player.attackTimer = player.attackCooldown
+        end
+    end
+end
+
+-- Update enemies
+local function updateEnemies(dt)
+    -- First, apply separation so enemies don't stack
+    for _, enemy in ipairs(enemies) do
+        if enemy.isAlive then
+            -- Separate from other enemies
+            local pushX, pushY = 0, 0
+            for _, other in ipairs(enemies) do
+                if other ~= enemy and other.isAlive then
+                    local dist = Utils.distance(enemy.x, enemy.y, other.x, other.y)
+                    local minDist = enemy.radius + other.radius + Config.separation.minGap
+                    if dist < minDist and dist > 0.1 then
+                        local dx, dy = Utils.normalize(enemy.x - other.x, enemy.y - other.y)
+                        local pushStrength = (minDist - dist) / minDist
+                        pushX = pushX + dx * pushStrength * Config.separation.enemyToEnemy
+                        pushY = pushY + dy * pushStrength * Config.separation.enemyToEnemy
+                    end
+                end
+            end
+            enemy.x = enemy.x + pushX * dt
+            enemy.y = enemy.y + pushY * dt
+        end
+    end
     
-    -- Draw player outline
+    for i = #enemies, 1, -1 do
+        local enemy = enemies[i]
+        
+        if enemy.isAlive then
+            enemy.bobOffset = math.sin(game.time * Config.visuals.unitBobSpeed + enemy.bobPhase) * Config.visuals.unitBobAmount
+            
+            local target, dist = Combat.findNearestTarget(enemy.x, enemy.y, false, player, enemies, allies)
+            
+            if target and dist <= enemy.aggroRange then
+                enemy.state = "chase"
+                
+                -- Determine optimal attack distance based on type
+                local optimalDist = enemy.attackRange
+                if enemy.combatType == "melee" then
+                    optimalDist = enemy.meleeRange
+                elseif enemy.combatType == "ranged" or enemy.combatType == "boss" then
+                    optimalDist = enemy.attackRange * 0.7  -- Stay back a bit
+                elseif enemy.combatType == "hybrid" then
+                    optimalDist = enemy.attackRange * 0.5  -- Medium distance
+                end
+                
+                local dx, dy = Utils.direction(enemy.x, enemy.y, target.x, target.y)
+                
+                -- Movement based on combat type
+                if enemy.combatType == "melee" then
+                    -- Melee: always close in
+                    if dist > enemy.meleeRange * 0.8 then
+                        World.moveEntity(enemy, dx, dy, dt)
+                    end
+                elseif enemy.combatType == "ranged" then
+                    -- Ranged: keep distance, back up if too close
+                    if dist < enemy.attackRange * 0.4 then
+                        World.moveEntity(enemy, -dx * 0.5, -dy * 0.5, dt)
+                    elseif dist > enemy.attackRange * 0.9 then
+                        World.moveEntity(enemy, dx * 0.7, dy * 0.7, dt)
+                    end
+                else
+                    -- Hybrid/Boss: medium approach
+                    if dist > optimalDist then
+                        World.moveEntity(enemy, dx, dy, dt)
+                    end
+                end
+                
+                -- Attack logic
+                enemy.attackTimer = enemy.attackTimer - dt
+                if enemy.attackTimer <= 0 then
+                    local canAttack = false
+                    
+                    if enemy.combatType == "melee" then
+                        canAttack = dist <= enemy.meleeRange
+                    else
+                        canAttack = dist <= enemy.attackRange
+                    end
+                    
+                    if canAttack then
+                        if enemy.combatType == "melee" then
+                            -- Melee attack (instant damage)
+                            Combat.meleeAttack(enemy, target, enemy.damage, 
+                                enemy.damageType == "aoe", enemy.aoeRadius,
+                                false, player, enemies, allies, game.time)
+                        else
+                            -- Ranged attack (projectile)
+                            local isAoe = enemy.damageType == "aoe"
+                            Combat.createProjectile(enemy.x, enemy.y, target.x, target.y, 
+                                enemy.damage, false, enemy.color, isAoe, enemy.aoeRadius)
+                        end
+                        enemy.attackTimer = enemy.attackCooldown
+                    end
+                end
+            else
+                enemy.state = "idle"
+                enemy.wanderTimer = enemy.wanderTimer - dt
+                if enemy.wanderTimer <= 0 then
+                    enemy.targetX = enemy.x + Utils.randomFloat(-150, 150)
+                    enemy.targetY = enemy.y + Utils.randomFloat(-150, 150)
+                    enemy.targetX = Utils.clamp(enemy.targetX, 50, Config.world.width - 50)
+                    enemy.targetY = Utils.clamp(enemy.targetY, 50, Config.world.height - 50)
+                    enemy.wanderTimer = 3 + math.random() * 3
+                end
+                
+                local dx, dy = Utils.direction(enemy.x, enemy.y, enemy.targetX, enemy.targetY)
+                if Utils.distance(enemy.x, enemy.y, enemy.targetX, enemy.targetY) > 20 then
+                    World.moveEntity(enemy, dx * 0.4, dy * 0.4, dt)
+                end
+            end
+            
+            World.unstickEntity(enemy)
+        else
+            -- Enemy died - create corpse for revival!
+            local corpse = createCorpse(enemy)
+            table.insert(corpses, corpse)
+            table.remove(enemies, i)
+            game.stats.kills = game.stats.kills + 1
+        end
+    end
+end
+
+-- Update corpses
+local function updateCorpses(dt)
+    for i = #corpses, 1, -1 do
+        local corpse = corpses[i]
+        corpse.lifetime = corpse.lifetime - dt
+        corpse.fadeAlpha = Utils.clamp(corpse.lifetime / 3, 0, 1)  -- Fade out in last 3 seconds
+        
+        -- Pulse effect
+        corpse.bobOffset = math.sin(game.time * 4) * 2
+        
+        -- Remove expired corpses
+        if corpse.lifetime <= 0 then
+            table.remove(corpses, i)
+        end
+    end
+end
+
+-- Update allies
+local function updateAllies(dt)
+    -- First, apply separation so allies don't stack on each other
+    for _, ally in ipairs(allies) do
+        if ally.isAlive then
+            local pushX, pushY = 0, 0
+            
+            -- Separate from other allies
+            for _, other in ipairs(allies) do
+                if other ~= ally and other.isAlive then
+                    local dist = Utils.distance(ally.x, ally.y, other.x, other.y)
+                    local minDist = ally.radius + other.radius + Config.separation.minGap
+                    if dist < minDist and dist > 0.1 then
+                        local dx, dy = Utils.normalize(ally.x - other.x, ally.y - other.y)
+                        local pushStrength = (minDist - dist) / minDist
+                        pushX = pushX + dx * pushStrength * Config.separation.allyToAlly
+                        pushY = pushY + dy * pushStrength * Config.separation.allyToAlly
+                    elseif dist <= 0.1 then
+                        -- Exactly on top - push in random direction
+                        local angle = math.random() * math.pi * 2
+                        pushX = pushX + math.cos(angle) * Config.separation.allyToAlly
+                        pushY = pushY + math.sin(angle) * Config.separation.allyToAlly
+                    end
+                end
+            end
+            
+            -- Separate from player (don't crowd the player)
+            local distToPlayer = Utils.distance(ally.x, ally.y, player.x, player.y)
+            local minDistToPlayer = ally.radius + player.radius + Config.separation.minGap + 5
+            if distToPlayer < minDistToPlayer and distToPlayer > 0.1 then
+                local dx, dy = Utils.normalize(ally.x - player.x, ally.y - player.y)
+                local pushStrength = (minDistToPlayer - distToPlayer) / minDistToPlayer
+                pushX = pushX + dx * pushStrength * Config.separation.allyToPlayer
+                pushY = pushY + dy * pushStrength * Config.separation.allyToPlayer
+            end
+            
+            ally.x = ally.x + pushX * dt
+            ally.y = ally.y + pushY * dt
+        end
+    end
+    
+    for i = #allies, 1, -1 do
+        local ally = allies[i]
+        
+        if ally.isAlive then
+            ally.bobOffset = math.sin(game.time * Config.visuals.unitBobSpeed + ally.bobPhase) * Config.visuals.unitBobAmount
+            
+            local target, dist = Combat.findNearestTarget(ally.x, ally.y, true, player, enemies, allies)
+            
+            -- Determine attack range based on ally's combat type
+            local effectiveRange = ally.attackRange or Config.combat.allyAttackRange
+            if ally.combatType == "melee" then
+                effectiveRange = ally.meleeRange or 50
+            end
+            
+            if target and dist <= Config.combat.allyAttackRange * 1.2 then
+                -- Attack mode - move toward target
+                local dx, dy = Utils.direction(ally.x, ally.y, target.x, target.y)
+                
+                if ally.combatType == "melee" then
+                    -- Melee allies chase aggressively
+                    if dist > ally.meleeRange * 0.8 then
+                        World.moveEntity(ally, dx, dy, dt)
+                    end
+                elseif ally.combatType == "ranged" then
+                    -- Ranged allies keep distance
+                    if dist > effectiveRange then
+                        World.moveEntity(ally, dx * 0.8, dy * 0.8, dt)
+                    elseif dist < effectiveRange * 0.4 then
+                        World.moveEntity(ally, -dx * 0.5, -dy * 0.5, dt)
+                    end
+                else
+                    -- Default behavior
+                    if dist > 50 then
+                        World.moveEntity(ally, dx, dy, dt)
+                    end
+                end
+                
+                -- Attack logic
+                ally.attackTimer = ally.attackTimer - dt
+                if ally.attackTimer <= 0 then
+                    local canAttack = false
+                    
+                    if ally.combatType == "melee" then
+                        canAttack = dist <= (ally.meleeRange or 50)
+                    else
+                        canAttack = dist <= (ally.attackRange or Config.combat.attackRange)
+                    end
+                    
+                    if canAttack then
+                        if ally.combatType == "melee" then
+                            -- Melee attack
+                            Combat.meleeAttack(ally, target, ally.damage,
+                                ally.damageType == "aoe", ally.aoeRadius or 50,
+                                true, player, enemies, allies, game.time)
+                        else
+                            -- Ranged attack
+                            local isAoe = ally.damageType == "aoe"
+                            Combat.createProjectile(ally.x, ally.y, target.x, target.y,
+                                ally.damage, true, Colors.player, isAoe, ally.aoeRadius)
+                        end
+                        ally.attackTimer = ally.attackCooldown
+                    end
+                end
+            else
+                -- Follow player - stay close!
+                local distToPlayer = Utils.distance(ally.x, ally.y, player.x, player.y)
+                if distToPlayer > Config.combat.allyFollowDistance then
+                    local dx, dy = Utils.direction(ally.x, ally.y, player.x, player.y)
+                    -- Move at full speed to keep up with player
+                    World.moveEntity(ally, dx, dy, dt)
+                end
+            end
+            
+            World.unstickEntity(ally)
+        else
+            table.remove(allies, i)
+            game.stats.armySize = #allies
+        end
+    end
+end
+
+-- Draw HP bar
+local function drawHPBar(x, y, hp, maxHp, width, height, barColor)
+    local ratio = Utils.clamp(hp / maxHp, 0, 1)
+    
+    love.graphics.setColor(Colors.hpBarBg)
+    love.graphics.rectangle("fill", x - width/2, y, width, height, 2, 2)
+    
+    love.graphics.setColor(barColor or Colors.hpBar)
+    love.graphics.rectangle("fill", x - width/2, y, width * ratio, height, 2, 2)
+    
+    love.graphics.setColor(1, 1, 1, 0.3)
+    love.graphics.rectangle("line", x - width/2, y, width, height, 2, 2)
+end
+
+-- Draw a unit
+local function drawUnit(unit, color, isAlly, showName)
+    local x, y = unit.x, unit.y + unit.bobOffset
+    
+    -- Use glow color if available
+    local glowColor = unit.glowColor or color
+    
+    -- Shadow
+    love.graphics.setColor(Colors.shadow)
+    love.graphics.circle("fill", x + 3, y + 5, unit.radius * 0.9)
+    
+    -- Glow (use glow color for spirits)
+    for i = Config.visuals.glowLayers, 1, -1 do
+        love.graphics.setColor(glowColor[1], glowColor[2], glowColor[3], 0.15 / i)
+        love.graphics.circle("fill", x, y, unit.radius + i * Config.visuals.glowSize)
+    end
+    
+    -- Body
+    love.graphics.setColor(color)
+    love.graphics.circle("fill", x, y, unit.radius)
+    
+    -- Combat type indicator (melee = inner ring, ranged = outer particles)
+    if unit.combatType == "melee" then
+        love.graphics.setColor(1, 1, 1, 0.15)
+        love.graphics.setLineWidth(2)
+        love.graphics.circle("line", x, y, unit.radius * 0.6)
+    elseif unit.combatType == "boss" then
+        -- Boss crown effect
+        love.graphics.setColor(1, 0.8, 0.2, 0.5)
+        love.graphics.setLineWidth(3)
+        love.graphics.circle("line", x, y, unit.radius + 8)
+        love.graphics.circle("line", x, y, unit.radius + 12)
+    end
+    
+    -- Ally ring (golden ring to show they're tamed)
+    if isAlly then
+        love.graphics.setColor(1, 0.9, 0.5, 0.7)
+        love.graphics.setLineWidth(3)
+        love.graphics.circle("line", x, y, unit.radius + 4)
+    end
+    
+    -- Highlight
+    love.graphics.setColor(1, 1, 1, 0.35)
+    love.graphics.circle("fill", x - unit.radius * 0.3, y - unit.radius * 0.3, unit.radius * 0.3)
+    
+    -- Outline
     love.graphics.setColor(1, 1, 1, 0.2)
     love.graphics.setLineWidth(2)
-    love.graphics.circle("line", player.x, player.y + player.bobOffset, player.radius)
+    love.graphics.circle("line", x, y, unit.radius)
     
-    -- End camera transform
-    love.graphics.pop()
+    -- HP bar and name
+    local yOffset = unit.radius + 8
     
-    -- Draw UI (screen space, not affected by camera)
-    drawUI()
-    
-    -- Draw minimap
-    drawMinimap()
-end
-
-function drawCheckerboard()
-    local tileSize = world.tileSize
-    local cols = math.ceil(world.width / tileSize)
-    local rows = math.ceil(world.height / tileSize)
-    
-    for row = 0, rows - 1 do
-        for col = 0, cols - 1 do
-            local x = col * tileSize
-            local y = row * tileSize
-            
-            -- Alternating colors
-            if (col + row) % 2 == 0 then
-                love.graphics.setColor(colors.bg1)
-            else
-                love.graphics.setColor(colors.bg2)
-            end
-            
-            love.graphics.rectangle("fill", x, y, tileSize, tileSize)
-        end
+    -- HP bar (only if damaged or is enemy/boss)
+    if unit.hp < unit.maxHp or unit.combatType == "boss" then
+        local barWidth = math.max(40, unit.radius * 2)
+        local barColor = isAlly and Colors.player or (unit.isPlayer and Colors.hpBar or color)
+        drawHPBar(x, y - yOffset - 8, unit.hp, unit.maxHp, barWidth, 5, barColor)
+        yOffset = yOffset + 12
     end
     
-    -- Draw world boundary
-    love.graphics.setColor(colors.accent[1], colors.accent[2], colors.accent[3], 0.3)
-    love.graphics.setLineWidth(4)
-    love.graphics.rectangle("line", 0, 0, world.width, world.height)
-end
-
-function drawGridLines()
-    local tileSize = world.tileSize
-    
-    love.graphics.setColor(1, 1, 1, 0.03)
-    love.graphics.setLineWidth(1)
-    
-    -- Vertical lines
-    for x = 0, world.width, tileSize do
-        love.graphics.line(x, 0, x, world.height)
-    end
-    
-    -- Horizontal lines
-    for y = 0, world.height, tileSize do
-        love.graphics.line(0, y, world.width, y)
+    -- Enemy name (show for enemies, not allies or player)
+    if showName and unit.name and not unit.isPlayer and not isAlly then
+        love.graphics.setColor(1, 1, 1, 0.8)
+        local font = love.graphics.getFont()
+        local nameWidth = font:getWidth(unit.name)
+        love.graphics.print(unit.name, x - nameWidth / 2, y - yOffset - 12)
     end
 end
 
-function drawObstacles()
-    for _, obs in ipairs(obstacles) do
-        local x, y, w, h = obs.x, obs.y, obs.width, obs.height
-        
-        -- Shadow
-        love.graphics.setColor(0, 0, 0, 0.3)
-        love.graphics.rectangle("fill", x + 4, y + 4, w, h, 4, 4)
-        
-        -- Main body (dark wood)
-        love.graphics.setColor(colors.obstacle)
-        love.graphics.rectangle("fill", x, y, w, h, 4, 4)
-        
-        -- Top edge highlight
-        love.graphics.setColor(colors.obstacleLight)
-        love.graphics.rectangle("fill", x + 2, y + 2, w - 4, 8, 2, 2)
-        
-        -- Wood grain lines
-        love.graphics.setColor(colors.obstacleAccent)
-        love.graphics.setLineWidth(1)
-        for i = 1, 3 do
-            local lineY = y + 15 + i * 12
-            if lineY < y + h - 5 then
-                love.graphics.line(x + 6, lineY, x + w - 6, lineY)
-            end
-        end
-        
-        -- Border
-        love.graphics.setColor(colors.obstacleDark)
-        love.graphics.setLineWidth(2)
-        love.graphics.rectangle("line", x, y, w, h, 4, 4)
-        
-        -- Corner accents (nail/bolt look)
-        love.graphics.setColor(0.6, 0.5, 0.35)
-        local dotSize = 3
-        love.graphics.circle("fill", x + 8, y + 8, dotSize)
-        love.graphics.circle("fill", x + w - 8, y + 8, dotSize)
-        love.graphics.circle("fill", x + 8, y + h - 8, dotSize)
-        love.graphics.circle("fill", x + w - 8, y + h - 8, dotSize)
-    end
-end
-
-function drawTrail()
+-- Draw player trail
+local function drawPlayerTrail()
     for i = #player.trail, 1, -1 do
         local t = player.trail[i]
         if t.alpha > 0.01 then
             local size = player.radius * (1 - i / (#player.trail + 2))
-            love.graphics.setColor(colors.player[1], colors.player[2], colors.player[3], t.alpha * 0.5)
+            love.graphics.setColor(Colors.player[1], Colors.player[2], Colors.player[3], t.alpha * 0.5)
             love.graphics.circle("fill", t.x, t.y, size)
         end
     end
 end
 
-function drawUI()
+-- Draw player HP in UI
+local function drawPlayerHP()
     local w, h = love.graphics.getDimensions()
+    local barWidth, barHeight = 200, 20
+    local x, y = w - barWidth - 20, 140
     
-    -- Title
-    love.graphics.setColor(colors.accent)
-    love.graphics.print("AUTOBATTLER PROTOTYPE", 20, 20)
+    -- Panel
+    love.graphics.setColor(0, 0, 0, 0.6)
+    love.graphics.rectangle("fill", x - 10, y - 30, barWidth + 20, 70, 6, 6)
     
-    -- Controls hint
-    love.graphics.setColor(1, 1, 1, 0.5)
-    love.graphics.print("WASD / Arrow Keys to move  |  R = Reset position", 20, 45)
+    love.graphics.setColor(Colors.player)
+    love.graphics.print("YOUR HP", x, y - 25)
     
-    -- Position display (world coordinates)
-    love.graphics.setColor(1, 1, 1, 0.3)
-    love.graphics.print(string.format("World: %.0f, %.0f", player.x, player.y), 20, 70)
-    love.graphics.print(string.format("Map: %d x %d", world.width, world.height), 20, 90)
+    -- Bar background
+    love.graphics.setColor(Colors.hpBarBg)
+    love.graphics.rectangle("fill", x, y, barWidth, barHeight, 4, 4)
+    
+    -- Bar fill
+    local ratio = Utils.clamp(player.hp / player.maxHp, 0, 1)
+    local barColor = ratio > 0.5 and Colors.hpBar or (ratio > 0.25 and Colors.hpBarMid or Colors.hpBarLow)
+    love.graphics.setColor(barColor)
+    love.graphics.rectangle("fill", x, y, barWidth * ratio, barHeight, 4, 4)
+    
+    -- Border
+    love.graphics.setColor(Colors.player)
+    love.graphics.setLineWidth(2)
+    love.graphics.rectangle("line", x, y, barWidth, barHeight, 4, 4)
+    
+    -- Text
+    love.graphics.setColor(1, 1, 1)
+    love.graphics.printf(string.format("%d / %d", player.hp, player.maxHp), x, y + 3, barWidth, "center")
 end
 
-function drawMinimap()
+-- Draw UI
+local function drawUI()
     local w, h = love.graphics.getDimensions()
     
-    -- Minimap settings
-    local mapW = 150
-    local mapH = 112  -- Maintain aspect ratio of world
-    local mapX = w - mapW - 15
-    local mapY = 15
-    local scaleX = mapW / world.width
-    local scaleY = mapH / world.height
+    love.graphics.setColor(1, 0.85, 0.4)  -- Golden title
+    love.graphics.print("ONMYOJI: SPIRIT TAMER", 20, 20)
     
-    -- Background
+    love.graphics.setColor(1, 1, 1, 0.5)
+    love.graphics.print("WASD = Move | E = Tame fallen spirit | R = Reset", 20, 45)
+    
+    love.graphics.setColor(Colors.player)
+    love.graphics.print(string.format("Tamed Spirits: %d", game.stats.armySize), 20, 75)
+    
+    love.graphics.setColor(0.7, 0.5, 0.9)
+    love.graphics.print(string.format("Wild Spirits: %d", #enemies), 20, 95)
+    
+    -- Show corpse count
+    if #corpses > 0 then
+        love.graphics.setColor(1, 0.8, 0.3)
+        love.graphics.print(string.format("Fallen Spirits: %d (press E to tame)", #corpses), 20, 115)
+    end
+    
+    love.graphics.setColor(1, 1, 1, 0.3)
+    love.graphics.print(string.format("Defeated: %d", game.stats.kills), 20, 135)
+    
+    -- Game over / Victory
+    if not player.isAlive then
+        love.graphics.setColor(0, 0, 0, 0.8)
+        love.graphics.rectangle("fill", w/2 - 160, h/2 - 60, 320, 120, 10, 10)
+        love.graphics.setColor(0.8, 0.2, 0.2)
+        love.graphics.printf("SPIRIT CONSUMED", w/2 - 160, h/2 - 40, 320, "center")
+        love.graphics.setColor(1, 1, 1, 0.6)
+        love.graphics.printf("Your journey ends here...", w/2 - 160, h/2 - 10, 320, "center")
+        love.graphics.setColor(1, 1, 1, 0.8)
+        love.graphics.printf("Press R to begin anew", w/2 - 160, h/2 + 20, 320, "center")
+    elseif #enemies == 0 then
+        love.graphics.setColor(0, 0, 0, 0.8)
+        love.graphics.rectangle("fill", w/2 - 160, h/2 - 60, 320, 120, 10, 10)
+        love.graphics.setColor(1, 0.85, 0.3)
+        love.graphics.printf("ALL SPIRITS TAMED!", w/2 - 160, h/2 - 40, 320, "center")
+        love.graphics.setColor(1, 1, 1, 0.7)
+        love.graphics.printf("You have mastered the spirit realm", w/2 - 160, h/2 - 10, 320, "center")
+        love.graphics.printf("Spirits collected: " .. game.stats.armySize, w/2 - 160, h/2 + 20, 320, "center")
+    end
+end
+
+-- Draw minimap
+local function drawMinimap()
+    local w, h = love.graphics.getDimensions()
+    local mapW, mapH = 150, 112
+    local mapX, mapY = w - mapW - 15, 15
+    local scaleX, scaleY = mapW / Config.world.width, mapH / Config.world.height
+    
     love.graphics.setColor(0, 0, 0, 0.6)
     love.graphics.rectangle("fill", mapX - 5, mapY - 5, mapW + 10, mapH + 10, 4, 4)
     
-    -- Map area
-    love.graphics.setColor(colors.bg2[1], colors.bg2[2], colors.bg2[3], 0.8)
+    love.graphics.setColor(Colors.grass2[1], Colors.grass2[2], Colors.grass2[3], 0.8)
     love.graphics.rectangle("fill", mapX, mapY, mapW, mapH)
     
-    -- Obstacles on minimap
-    love.graphics.setColor(colors.obstacle[1], colors.obstacle[2], colors.obstacle[3], 0.9)
-    for _, obs in ipairs(obstacles) do
-        local ox = mapX + obs.x * scaleX
-        local oy = mapY + obs.y * scaleY
-        local ow = math.max(2, obs.width * scaleX)
-        local oh = math.max(2, obs.height * scaleY)
-        love.graphics.rectangle("fill", ox, oy, ow, oh)
+    -- Obstacles
+    love.graphics.setColor(Colors.obstacle[1], Colors.obstacle[2], Colors.obstacle[3], 0.9)
+    for _, obs in ipairs(World.obstacles) do
+        love.graphics.rectangle("fill", 
+            mapX + obs.x * scaleX, mapY + obs.y * scaleY,
+            math.max(2, obs.width * scaleX), math.max(2, obs.height * scaleY))
     end
     
-    -- Camera viewport on minimap
-    local screenW, screenH = love.graphics.getDimensions()
-    love.graphics.setColor(1, 1, 1, 0.3)
-    love.graphics.rectangle("line", 
-        mapX + camera.x * scaleX,
-        mapY + camera.y * scaleY,
-        screenW * scaleX,
-        screenH * scaleY
-    )
+    -- Enemies
+    for _, enemy in ipairs(enemies) do
+        if enemy.isAlive then
+            love.graphics.setColor(enemy.color)
+            love.graphics.circle("fill", mapX + enemy.x * scaleX, mapY + enemy.y * scaleY, 3)
+        end
+    end
     
-    -- Player on minimap
-    love.graphics.setColor(colors.player)
+    -- Corpses (orange/yellow blinking)
+    local corpseAlpha = 0.5 + math.sin(game.time * 6) * 0.3
+    love.graphics.setColor(0.9, 0.6, 0.2, corpseAlpha)
+    for _, corpse in ipairs(corpses) do
+        love.graphics.circle("fill", mapX + corpse.x * scaleX, mapY + corpse.y * scaleY, 3)
+    end
+    
+    -- Allies (now shown in player color - red)
+    love.graphics.setColor(Colors.player[1], Colors.player[2], Colors.player[3], 0.9)
+    for _, ally in ipairs(allies) do
+        if ally.isAlive then
+            love.graphics.circle("fill", mapX + ally.x * scaleX, mapY + ally.y * scaleY, 3)
+        end
+    end
+    
+    -- Player
+    love.graphics.setColor(Colors.player)
     love.graphics.circle("fill", mapX + player.x * scaleX, mapY + player.y * scaleY, 4)
     
-    -- Border
-    love.graphics.setColor(colors.accent)
+    love.graphics.setColor(Colors.accent)
     love.graphics.setLineWidth(1)
     love.graphics.rectangle("line", mapX, mapY, mapW, mapH)
     
-    -- Label
     love.graphics.setColor(1, 1, 1, 0.5)
     love.graphics.print("MINIMAP", mapX, mapY + mapH + 5)
+end
+
+-- Reset game
+local function resetGame()
+    player.x = Config.player.startX
+    player.y = Config.player.startY
+    player.hp = Config.player.maxHp
+    player.isAlive = true
+    player.attackTimer = 0
+    player.lastDamageTime = 0
+    
+    for i = 1, #player.trail do
+        player.trail[i].x = player.x
+        player.trail[i].y = player.y
+        player.trail[i].alpha = 0
+    end
+    
+    allies = {}
+    corpses = {}  -- Clear corpses
+    nearbyCorpse = nil
+    Combat.clearProjectiles()
+    game.stats.kills = 0
+    game.stats.armySize = 0
+    
+    spawnEnemies()
+    World.unstickEntity(player)
+end
+
+-- Love2D callbacks
+function love.load()
+    math.randomseed(os.time())
+    love.graphics.setBackgroundColor(Colors.grass1)
+    love.graphics.setLineStyle("smooth")
+    
+    -- Initialize player trail
+    for i = 1, Config.visuals.trailLength do
+        table.insert(player.trail, {x = player.x, y = player.y, alpha = 0})
+    end
+    
+    World.generateObstacles()
+    spawnEnemies()
+    World.unstickEntity(player)
+    
+    local w, h = love.graphics.getDimensions()
+    camera.x = player.x - w / 2
+    camera.y = player.y - h / 2
+end
+
+function love.update(dt)
+    game.time = game.time + dt
+    local w, h = love.graphics.getDimensions()
+    
+    updatePlayer(dt)
+    updateEnemies(dt)
+    updateAllies(dt)
+    updateCorpses(dt)
+    Combat.updateProjectiles(dt, player, enemies, allies, game.time)
+    Combat.updateAoeEffects(dt)
+    
+    -- Camera
+    local targetCamX = player.x - w / 2
+    local targetCamY = player.y - h / 2
+    camera.x = camera.x + (targetCamX - camera.x) * camera.smoothing * dt
+    camera.y = camera.y + (targetCamY - camera.y) * camera.smoothing * dt
+    camera.x = Utils.clamp(camera.x, 0, Config.world.width - w)
+    camera.y = Utils.clamp(camera.y, 0, Config.world.height - h)
+end
+
+-- Draw a corpse (dead enemy waiting for revival)
+local function drawCorpse(corpse)
+    local x, y = corpse.x, corpse.y + corpse.bobOffset
+    local alpha = corpse.fadeAlpha * 0.7
+    
+    -- Pulsing revival indicator
+    local pulseSize = 1 + math.sin(game.time * 6) * 0.1
+    
+    -- Shadow
+    love.graphics.setColor(0, 0, 0, alpha * 0.3)
+    love.graphics.circle("fill", x + 2, y + 3, corpse.radius * 0.8)
+    
+    -- Death glow (grayed out original color)
+    local grayColor = {
+        corpse.originalColor[1] * 0.4,
+        corpse.originalColor[2] * 0.4,
+        corpse.originalColor[3] * 0.4
+    }
+    
+    love.graphics.setColor(grayColor[1], grayColor[2], grayColor[3], alpha * 0.5)
+    love.graphics.circle("fill", x, y, corpse.radius * pulseSize)
+    
+    -- X mark to show it's dead
+    love.graphics.setColor(1, 0.3, 0.3, alpha)
+    love.graphics.setLineWidth(3)
+    local markSize = corpse.radius * 0.5
+    love.graphics.line(x - markSize, y - markSize, x + markSize, y + markSize)
+    love.graphics.line(x + markSize, y - markSize, x - markSize, y + markSize)
+    
+    -- Spirit name above corpse
+    if corpse.name then
+        love.graphics.setColor(0.8, 0.6, 0.2, alpha)
+        local font = love.graphics.getFont()
+        local nameWidth = font:getWidth(corpse.name)
+        love.graphics.print(corpse.name, x - nameWidth / 2, y - corpse.radius - 25)
+    end
+    
+    -- Revival ring (if player is nearby)
+    local distToPlayer = Utils.distance(corpse.x, corpse.y, player.x, player.y)
+    if distToPlayer <= Config.revival.reviveRange then
+        -- Glowing revival circle
+        love.graphics.setColor(Colors.player[1], Colors.player[2], Colors.player[3], 0.3 + math.sin(game.time * 8) * 0.2)
+        love.graphics.setLineWidth(3)
+        love.graphics.circle("line", x, y, corpse.radius + 10 + math.sin(game.time * 4) * 3)
+    end
+end
+
+-- Draw revive prompt
+local function drawRevivePrompt()
+    if nearbyCorpse and player.isAlive then
+        local w, h = love.graphics.getDimensions()
+        
+        -- Prompt box
+        local promptText = "Press [E] to TAME"
+        local promptW, promptH = 180, 50
+        local promptX = w / 2 - promptW / 2
+        local promptY = h - 120
+        
+        -- Background
+        love.graphics.setColor(0, 0, 0, 0.8)
+        love.graphics.rectangle("fill", promptX, promptY, promptW, promptH, 8, 8)
+        
+        -- Pulsing border
+        local pulse = 0.6 + math.sin(game.time * 6) * 0.4
+        love.graphics.setColor(Colors.player[1], Colors.player[2], Colors.player[3], pulse)
+        love.graphics.setLineWidth(3)
+        love.graphics.rectangle("line", promptX, promptY, promptW, promptH, 8, 8)
+        
+        -- Text
+        love.graphics.setColor(1, 1, 1)
+        love.graphics.printf(promptText, promptX, promptY + 15, promptW, "center")
+        
+        -- Timer bar showing corpse lifetime
+        local timeRatio = nearbyCorpse.lifetime / Config.revival.corpseLifetime
+        love.graphics.setColor(Colors.player[1], Colors.player[2], Colors.player[3], 0.8)
+        love.graphics.rectangle("fill", promptX + 10, promptY + promptH - 12, (promptW - 20) * timeRatio, 5, 2, 2)
+    end
+end
+
+function love.draw()
+    local w, h = love.graphics.getDimensions()
+    
+    love.graphics.push()
+    love.graphics.translate(-camera.x, -camera.y)
+    
+    -- World
+    World.drawBackground()
+    World.drawGridLines()
+    World.drawObstacles()
+    
+    -- Attack range indicator
+    if player.isAlive and Config.debug.showAttackRange then
+        love.graphics.setColor(Colors.player[1], Colors.player[2], Colors.player[3], 0.1)
+        love.graphics.circle("fill", player.x, player.y, Config.combat.attackRange)
+        love.graphics.setColor(Colors.player[1], Colors.player[2], Colors.player[3], 0.2)
+        love.graphics.setLineWidth(1)
+        love.graphics.circle("line", player.x, player.y, Config.combat.attackRange)
+    end
+    
+    -- Corpses (draw first, behind everything)
+    for _, corpse in ipairs(corpses) do
+        drawCorpse(corpse)
+    end
+    
+    -- Projectiles
+    Combat.drawProjectiles()
+    
+    -- Trail
+    drawPlayerTrail()
+    
+    -- Allies (now RED like player!)
+    for _, ally in ipairs(allies) do
+        if ally.isAlive then
+            drawUnit(ally, ally.baseColor, true)
+        end
+    end
+    
+    -- Enemies
+    for _, enemy in ipairs(enemies) do
+        if enemy.isAlive then
+            drawUnit(enemy, enemy.color, false, true)  -- Show enemy names
+        end
+    end
+    
+    -- Player
+    if player.isAlive then
+        drawUnit(player, Colors.player, false)
+    end
+    
+    love.graphics.pop()
+    
+    -- UI
+    drawUI()
+    drawPlayerHP()
+    drawMinimap()
+    drawRevivePrompt()
 end
 
 function love.keypressed(key)
     if key == "escape" then
         love.event.quit()
     elseif key == "r" then
-        -- Reset player position if stuck
-        resetPlayer()
+        resetGame()
+    elseif key == Config.revival.reviveKey then
+        -- Revive nearby corpse
+        if nearbyCorpse then
+            reviveCorpse(nearbyCorpse)
+            nearbyCorpse = nil
+        end
     end
 end
 
 function love.resize(w, h)
-    -- Recenter camera on player
     camera.x = player.x - w / 2
     camera.y = player.y - h / 2
-    
-    -- Clamp to bounds
-    camera.x = math.max(0, math.min(world.width - w, camera.x))
-    camera.y = math.max(0, math.min(world.height - h, camera.y))
+    camera.x = Utils.clamp(camera.x, 0, Config.world.width - w)
+    camera.y = Utils.clamp(camera.y, 0, Config.world.height - h)
 end
