@@ -1,0 +1,50 @@
+# Love2D build artifacts
+*.love
+build/
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Windows
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+
+# Linux
+*~
+.directory
+
+# IDE / Editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+*.sublime-workspace
+*.sublime-project
+
+# Cursor IDE
+.cursor/
+
+# Logs
+*.log
+
+# Temporary files
+*.tmp
+*.temp
+
+# Love2D specific
+*.zip
+
+# Build outputs for different platforms
+*.exe
+*.app/
+*.apk
+*.aab
+*.ipa
+
+# makelove build directory
+makelove-build/
+

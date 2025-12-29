@@ -1,0 +1,31 @@
+# makelove configuration
+# Install: pip install makelove
+# Build: makelove
+
+name = "Autobattler"
+default_targets = ["win64", "macos"]
+
+[build]
+# Files/folders to include
+source = [
+    "main.lua",
+    "conf.lua"
+]
+love_version = "11.4"
+
+[win64]
+# Windows 64-bit build
+# icon = "assets/icon.ico"  # Uncomment when you have an icon
+
+[macos]
+# macOS build
+# icon = "assets/icon.icns"  # Uncomment when you have an icon
+
+# [linux]
+# Linux AppImage (uncomment to enable)
+# Requires running on Linux
+
+# [lovejs]
+# Web build using love.js (uncomment to enable)
+# Great for itch.io web games!
+
