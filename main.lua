@@ -12,6 +12,8 @@ local Colors = require("src.colors")
 local Utils = require("src.utils")
 local World = require("src.world")
 local Combat = require("src.combat")
+local Sprites = require("src.sprites")
+local Environment = require("src.environment")
 
 -- Game state
 local game = {
@@ -26,7 +28,23 @@ local game = {
 local camera = {
     x = 0,
     y = 0,
+    zoom = Config.camera.zoom,
+    targetZoom = Config.camera.zoom,
     smoothing = Config.camera.smoothing
+}
+
+-- Formation system
+local formation = {
+    current = 1,  -- Index into Config.formations.formations
+    name = "circle"
+}
+
+-- Fog of war / exploration tracking
+local exploration = {
+    grid = {},           -- 2D grid tracking explored tiles
+    gridSize = 100,      -- Size of each exploration grid cell
+    cols = 0,
+    rows = 0
 }
 
 -- Player
@@ -48,8 +66,16 @@ local player = {
     -- Regeneration
     lastDamageTime = 0,
     regenRate = Config.player.regenRate,
-    regenDelay = Config.player.regenDelay
+    regenDelay = Config.player.regenDelay,
+    -- Sprite animation
+    sprites = nil,
+    facingLeft = false,
+    animState = "idle",  -- "idle", "walking", "attacking", "dead"
+    lastMoveX = 0
 }
+
+-- Player sprites (loaded in love.load)
+local playerSprites = nil
 
 -- Enemies, allies, and corpses
 local enemies = {}
@@ -258,9 +284,141 @@ local function spawnEnemies()
     print("Spawned " .. #enemies .. " enemies in groups")
 end
 
+-- Update exploration grid based on player position
+local function updateExploration()
+    if not Config.minimap.fogOfWar then return end
+    
+    local radius = Config.minimap.explorationRadius
+    local gridSize = exploration.gridSize
+    
+    -- Mark tiles within exploration radius as explored
+    local startCol = math.max(1, math.floor((player.x - radius) / gridSize) + 1)
+    local endCol = math.min(exploration.cols, math.ceil((player.x + radius) / gridSize))
+    local startRow = math.max(1, math.floor((player.y - radius) / gridSize) + 1)
+    local endRow = math.min(exploration.rows, math.ceil((player.y + radius) / gridSize))
+    
+    for row = startRow, endRow do
+        for col = startCol, endCol do
+            -- Check if cell center is within radius
+            local cellX = (col - 0.5) * gridSize
+            local cellY = (row - 0.5) * gridSize
+            local dist = Utils.distance(player.x, player.y, cellX, cellY)
+            if dist <= radius then
+                exploration.grid[row][col] = true
+            end
+        end
+    end
+end
+
+-- Get formation position for an ally
+local function getFormationPosition(allyIndex, totalAllies)
+    if totalAllies == 0 then return player.x, player.y end
+    
+    local formationName = formation.name
+    local px, py = player.x, player.y
+    local x, y
+    
+    -- Get direction player is facing (for directional formations)
+    local facingAngle = player.facingLeft and math.pi or 0
+    local behindAngle = player.facingLeft and 0 or math.pi
+    
+    if formationName == "circle" then
+        -- Circle around player
+        local radius = Config.formations.circleRadius
+        local angle = (allyIndex - 1) * (2 * math.pi / totalAllies) - math.pi / 2
+        x = px + math.cos(angle) * radius
+        y = py + math.sin(angle) * radius
+        
+    elseif formationName == "grid" then
+        -- Grid formation behind player (max 5 columns, multiple rows)
+        local spacing = Config.formations.gridSpacing
+        local maxCols = Config.formations.gridMaxCols
+        local startDist = Config.formations.gridStartDist
+        
+        -- Calculate row and column (0-indexed)
+        local col = (allyIndex - 1) % maxCols
+        local row = math.floor((allyIndex - 1) / maxCols)
+        
+        -- Center the columns
+        local colsInThisRow = math.min(maxCols, totalAllies - row * maxCols)
+        local colOffset = (col - (colsInThisRow - 1) / 2) * spacing
+        
+        -- Position behind player
+        local rowDist = startDist + row * spacing
+        x = px + math.cos(behindAngle) * rowDist
+        y = py + colOffset
+        
+    elseif formationName == "wedge" then
+        -- V-shape wedge formation pointing forward
+        local spacing = Config.formations.wedgeSpacing or 80
+        local wedgeAngle = math.rad(Config.formations.wedgeAngle)
+        
+        -- Alternate left and right sides
+        local position = allyIndex - 1
+        local side = (position % 2 == 0) and 1 or -1
+        local depth = math.floor(position / 2) + 1
+        
+        -- Calculate wedge position
+        local forwardDist = depth * spacing * 0.7
+        local sideOffset = depth * spacing * math.sin(wedgeAngle) * side
+        
+        x = px + math.cos(facingAngle) * forwardDist
+        y = py + sideOffset
+        
+    elseif formationName == "spread" then
+        -- Wide spread around player (semicircle behind)
+        local radius = Config.formations.spreadRadius
+        -- Spread in a semicircle behind player
+        local arcStart = behindAngle - math.pi * 0.6
+        local arcEnd = behindAngle + math.pi * 0.6
+        local arcRange = arcEnd - arcStart
+        local angle = arcStart + ((allyIndex - 1) / math.max(1, totalAllies - 1)) * arcRange
+        if totalAllies == 1 then angle = behindAngle end
+        x = px + math.cos(angle) * radius
+        y = py + math.sin(angle) * radius
+        
+    elseif formationName == "tight" then
+        -- Tight cluster close to player
+        local radius = Config.formations.tightRadius
+        local angle = (allyIndex - 1) * (2 * math.pi / totalAllies) - math.pi / 2
+        x = px + math.cos(angle) * radius
+        y = py + math.sin(angle) * radius
+        
+    else
+        -- Default: circle
+        local radius = Config.formations.circleRadius
+        local angle = (allyIndex - 1) * (2 * math.pi / totalAllies)
+        x = px + math.cos(angle) * radius
+        y = py + math.sin(angle) * radius
+    end
+    
+    -- Clamp to world bounds
+    x = Utils.clamp(x, 50, Config.world.width - 50)
+    y = Utils.clamp(y, 50, Config.world.height - 50)
+    
+    return x, y
+end
+
+-- Cycle to next formation
+local function cycleFormation()
+    formation.current = formation.current + 1
+    if formation.current > #Config.formations.formations then
+        formation.current = 1
+    end
+    formation.name = Config.formations.formations[formation.current]
+    print("Formation: " .. formation.name)
+end
+
 -- Update player
 local function updatePlayer(dt)
-    if not player.isAlive then return end
+    -- Update death animation even when dead
+    if not player.isAlive then
+        player.animState = "dead"
+        if playerSprites then
+            Sprites.updatePlayerSprites(playerSprites, player.animState, dt)
+        end
+        return
+    end
     
     World.unstickEntity(player)
     
@@ -286,11 +444,17 @@ local function updatePlayer(dt)
     local moving = dx ~= 0 or dy ~= 0
     World.moveEntity(player, dx, dy, dt)
     
-    -- Bob animation
+    -- Track facing direction based on horizontal movement
+    if dx ~= 0 then
+        player.lastMoveX = dx
+        player.facingLeft = dx < 0
+    end
+    
+    -- Bob animation (reduced since we have sprites now)
     if moving then
-        player.bobOffset = math.sin(game.time * Config.visuals.playerBobSpeed) * Config.visuals.playerBobAmount
+        player.bobOffset = math.sin(game.time * Config.visuals.playerBobSpeed) * Config.visuals.playerBobAmount * 0.3
     else
-        player.bobOffset = player.bobOffset * 0.9 + math.sin(game.time * 3) * 1.5 * 0.1
+        player.bobOffset = player.bobOffset * 0.9
     end
     
     -- Update trail
@@ -315,14 +479,39 @@ local function updatePlayer(dt)
         end
     end
     
+    -- Determine animation state
+    local isAttacking = Sprites.isAttackAnimationPlaying(playerSprites)
+    
     -- Auto-attack
     player.attackTimer = player.attackTimer - dt
-    if player.attackTimer <= 0 then
+    if player.attackTimer <= 0 and not isAttacking then
         local target, dist = Combat.findNearestTarget(player.x, player.y, true, player, enemies, allies)
         if target and dist <= Config.combat.attackRange then
-            Combat.createProjectile(player.x, player.y, target.x, target.y, player.damage, true, Colors.player)
+            -- Face the target when attacking
+            player.facingLeft = target.x < player.x
+            
+            -- Fire projectile from chest/hand height (adjust for larger sprite)
+            local spriteConfig = Config.sprites or {}
+            local scale = spriteConfig.playerScale or 0.35
+            local projY = player.y - (80 * scale / 0.12)  -- Scale projectile origin with sprite size
+            Combat.createProjectile(player.x, projY, target.x, target.y, player.damage, true, Colors.player)
             player.attackTimer = player.attackCooldown
+            player.animState = "attacking"
         end
+    end
+    
+    -- Update animation state
+    if isAttacking then
+        player.animState = "attacking"
+    elseif moving then
+        player.animState = "walking"
+    else
+        player.animState = "idle"
+    end
+    
+    -- Update player sprites
+    if playerSprites then
+        Sprites.updatePlayerSprites(playerSprites, player.animState, dt)
     end
 end
 
@@ -569,12 +758,23 @@ local function updateAllies(dt)
                     end
                 end
             else
-                -- Follow player - stay close!
-                local distToPlayer = Utils.distance(ally.x, ally.y, player.x, player.y)
-                if distToPlayer > Config.combat.allyFollowDistance then
-                    local dx, dy = Utils.direction(ally.x, ally.y, player.x, player.y)
-                    -- Move at full speed to keep up with player
-                    World.moveEntity(ally, dx, dy, dt)
+                -- Follow player using formation positions
+                local allyIndex = 0
+                for j, a in ipairs(allies) do
+                    if a == ally then
+                        allyIndex = j
+                        break
+                    end
+                end
+                
+                local formationX, formationY = getFormationPosition(allyIndex, #allies)
+                local distToFormation = Utils.distance(ally.x, ally.y, formationX, formationY)
+                
+                if distToFormation > 30 then
+                    local dx, dy = Utils.direction(ally.x, ally.y, formationX, formationY)
+                    -- Move toward formation position
+                    local speed = distToFormation > 200 and 1.0 or 0.7
+                    World.moveEntity(ally, dx * speed, dy * speed, dt)
                 end
             end
             
@@ -670,6 +870,47 @@ local function drawUnit(unit, color, isAlly, showName)
     end
 end
 
+-- Draw player with sprite animation
+local function drawPlayer()
+    local x, y = player.x, player.y + player.bobOffset
+    
+    -- Try to draw sprite first
+    if playerSprites then
+        love.graphics.setColor(1, 1, 1, 1)
+        local success = Sprites.drawPlayerSprite(playerSprites, x, y, player.facingLeft)
+        
+        if success then
+            -- Calculate sprite height for HP bar positioning
+            local spriteConfig = Config.sprites or {}
+            local scale = spriteConfig.playerScale or 0.35
+            local originYOffset = spriteConfig.originYOffset or 0.7
+            local spriteHeight = 768 * scale
+            local visibleHeight = spriteHeight * originYOffset  -- Height above entity position
+            
+            -- Draw HP bar above sprite if damaged
+            if player.hp < player.maxHp and player.isAlive then
+                local barWidth = 80
+                local barY = y - visibleHeight - 15  -- Above the sprite
+                drawHPBar(x, barY, player.hp, player.maxHp, barWidth, 8, Colors.hpBar)
+            end
+            return
+        end
+    end
+    
+    -- Fallback to circle if sprites failed to load
+    if player.isAlive then
+        drawUnit(player, Colors.player, false)
+    else
+        -- Draw death indicator for fallback
+        love.graphics.setColor(0.5, 0.5, 0.5, 0.7)
+        love.graphics.circle("fill", x, y, player.radius)
+        love.graphics.setColor(1, 0.3, 0.3, 1)
+        love.graphics.setLineWidth(4)
+        love.graphics.line(x - 20, y - 20, x + 20, y + 20)
+        love.graphics.line(x + 20, y - 20, x - 20, y + 20)
+    end
+end
+
 -- Draw player trail
 local function drawPlayerTrail()
     for i = #player.trail, 1, -1 do
@@ -686,11 +927,14 @@ end
 local function drawPlayerHP()
     local w, h = love.graphics.getDimensions()
     local barWidth, barHeight = 200, 20
-    local x, y = w - barWidth - 20, 140
+    
+    -- Position HP bar in bottom-right corner (away from minimap)
+    local x = w - barWidth - 20
+    local y = h - 60  -- Bottom of screen
     
     -- Panel
-    love.graphics.setColor(0, 0, 0, 0.6)
-    love.graphics.rectangle("fill", x - 10, y - 30, barWidth + 20, 70, 6, 6)
+    love.graphics.setColor(0, 0, 0, 0.7)
+    love.graphics.rectangle("fill", x - 10, y - 30, barWidth + 20, 75, 6, 6)
     
     love.graphics.setColor(Colors.player)
     love.graphics.print("YOUR HP", x, y - 25)
@@ -712,7 +956,7 @@ local function drawPlayerHP()
     
     -- Text
     love.graphics.setColor(1, 1, 1)
-    love.graphics.printf(string.format("%d / %d", player.hp, player.maxHp), x, y + 3, barWidth, "center")
+    love.graphics.printf(string.format("%d / %d", math.floor(player.hp), player.maxHp), x, y + 3, barWidth, "center")
 end
 
 -- Draw UI
@@ -723,7 +967,7 @@ local function drawUI()
     love.graphics.print("ONMYOJI: SPIRIT TAMER", 20, 20)
     
     love.graphics.setColor(1, 1, 1, 0.5)
-    love.graphics.print("WASD = Move | E = Tame fallen spirit | R = Reset", 20, 45)
+    love.graphics.print("WASD = Move | E = Tame | F = Formation | Scroll = Zoom | R = Reset", 20, 45)
     
     love.graphics.setColor(Colors.player)
     love.graphics.print(string.format("Tamed Spirits: %d", game.stats.armySize), 20, 75)
@@ -739,6 +983,12 @@ local function drawUI()
     
     love.graphics.setColor(1, 1, 1, 0.3)
     love.graphics.print(string.format("Defeated: %d", game.stats.kills), 20, 135)
+    
+    -- Formation indicator (only show if we have allies)
+    if #allies > 0 then
+        love.graphics.setColor(0.4, 0.9, 0.6)
+        love.graphics.print(string.format("Formation: %s (F to change)", formation.name:upper()), 20, 155)
+    end
     
     -- Game over / Victory
     if not player.isAlive then
@@ -764,29 +1014,59 @@ end
 -- Draw minimap
 local function drawMinimap()
     local w, h = love.graphics.getDimensions()
-    local mapW, mapH = 150, 112
+    local minimapConfig = Config.minimap or {}
+    local mapW = minimapConfig.width or 180
+    local mapH = minimapConfig.height or 135
     local mapX, mapY = w - mapW - 15, 15
     local scaleX, scaleY = mapW / Config.world.width, mapH / Config.world.height
     
-    love.graphics.setColor(0, 0, 0, 0.6)
-    love.graphics.rectangle("fill", mapX - 5, mapY - 5, mapW + 10, mapH + 10, 4, 4)
+    -- Background
+    love.graphics.setColor(0, 0, 0, 0.7)
+    love.graphics.rectangle("fill", mapX - 5, mapY - 5, mapW + 10, mapH + 30, 4, 4)
     
-    love.graphics.setColor(Colors.grass2[1], Colors.grass2[2], Colors.grass2[3], 0.8)
-    love.graphics.rectangle("fill", mapX, mapY, mapW, mapH)
+    -- Explored areas (light) vs unexplored (dark)
+    local gridSize = exploration.gridSize
+    local cellW = gridSize * scaleX
+    local cellH = gridSize * scaleY
     
-    -- Obstacles
-    love.graphics.setColor(Colors.obstacle[1], Colors.obstacle[2], Colors.obstacle[3], 0.9)
-    for _, obs in ipairs(World.obstacles) do
-        love.graphics.rectangle("fill", 
-            mapX + obs.x * scaleX, mapY + obs.y * scaleY,
-            math.max(2, obs.width * scaleX), math.max(2, obs.height * scaleY))
+    for row = 1, exploration.rows do
+        for col = 1, exploration.cols do
+            local cellX = mapX + (col - 1) * cellW
+            local cellY = mapY + (row - 1) * cellH
+            
+            if exploration.grid[row] and exploration.grid[row][col] then
+                -- Explored - show terrain
+                love.graphics.setColor(Colors.grass2[1], Colors.grass2[2], Colors.grass2[3], 0.8)
+            else
+                -- Unexplored - fog of war
+                local fogColor = minimapConfig.fogColor or {0.1, 0.1, 0.15, 0.9}
+                love.graphics.setColor(fogColor)
+            end
+            love.graphics.rectangle("fill", cellX, cellY, cellW + 1, cellH + 1)
+        end
     end
     
-    -- Enemies
+    -- Obstacles (only in explored areas)
+    love.graphics.setColor(Colors.obstacle[1], Colors.obstacle[2], Colors.obstacle[3], 0.9)
+    for _, obs in ipairs(World.obstacles) do
+        local obsCol = math.floor(obs.x / gridSize) + 1
+        local obsRow = math.floor(obs.y / gridSize) + 1
+        if exploration.grid[obsRow] and exploration.grid[obsRow][obsCol] then
+            love.graphics.rectangle("fill", 
+                mapX + obs.x * scaleX, mapY + obs.y * scaleY,
+                math.max(2, obs.width * scaleX), math.max(2, obs.height * scaleY))
+        end
+    end
+    
+    -- Enemies (only in explored areas)
     for _, enemy in ipairs(enemies) do
         if enemy.isAlive then
-            love.graphics.setColor(enemy.color)
-            love.graphics.circle("fill", mapX + enemy.x * scaleX, mapY + enemy.y * scaleY, 3)
+            local col = math.floor(enemy.x / gridSize) + 1
+            local row = math.floor(enemy.y / gridSize) + 1
+            if exploration.grid[row] and exploration.grid[row][col] then
+                love.graphics.setColor(enemy.color)
+                love.graphics.circle("fill", mapX + enemy.x * scaleX, mapY + enemy.y * scaleY, 3)
+            end
         end
     end
     
@@ -794,7 +1074,11 @@ local function drawMinimap()
     local corpseAlpha = 0.5 + math.sin(game.time * 6) * 0.3
     love.graphics.setColor(0.9, 0.6, 0.2, corpseAlpha)
     for _, corpse in ipairs(corpses) do
-        love.graphics.circle("fill", mapX + corpse.x * scaleX, mapY + corpse.y * scaleY, 3)
+        local col = math.floor(corpse.x / gridSize) + 1
+        local row = math.floor(corpse.y / gridSize) + 1
+        if exploration.grid[row] and exploration.grid[row][col] then
+            love.graphics.circle("fill", mapX + corpse.x * scaleX, mapY + corpse.y * scaleY, 3)
+        end
     end
     
     -- Allies (now shown in player color - red)
@@ -807,14 +1091,21 @@ local function drawMinimap()
     
     -- Player
     love.graphics.setColor(Colors.player)
-    love.graphics.circle("fill", mapX + player.x * scaleX, mapY + player.y * scaleY, 4)
+    love.graphics.circle("fill", mapX + player.x * scaleX, mapY + player.y * scaleY, 5)
     
+    -- Border
     love.graphics.setColor(Colors.accent)
     love.graphics.setLineWidth(1)
     love.graphics.rectangle("line", mapX, mapY, mapW, mapH)
     
-    love.graphics.setColor(1, 1, 1, 0.5)
-    love.graphics.print("MINIMAP", mapX, mapY + mapH + 5)
+    -- Labels
+    love.graphics.setColor(1, 1, 1, 0.7)
+    love.graphics.print("MINIMAP", mapX, mapY + mapH + 3)
+    
+    -- Zoom indicator
+    love.graphics.setColor(0.8, 0.8, 0.8, 0.6)
+    local zoomText = string.format("Zoom: %.0f%%", camera.zoom * 100)
+    love.graphics.print(zoomText, mapX + mapW - 60, mapY + mapH + 3)
 end
 
 -- Reset game
@@ -825,12 +1116,42 @@ local function resetGame()
     player.isAlive = true
     player.attackTimer = 0
     player.lastDamageTime = 0
+    player.animState = "idle"
+    player.facingLeft = false
+    
+    -- Reset sprite animations
+    if playerSprites then
+        if playerSprites.idle then playerSprites.idle:reset() end
+        if playerSprites.walk then playerSprites.walk:reset() end
+        if playerSprites.attack then playerSprites.attack:reset() end
+        if playerSprites.death then playerSprites.death:reset() end
+        playerSprites.currentAnim = "idle"
+        playerSprites.isAttacking = false
+    end
     
     for i = 1, #player.trail do
         player.trail[i].x = player.x
         player.trail[i].y = player.y
         player.trail[i].alpha = 0
     end
+    
+    -- Reset exploration grid (fog of war)
+    for row = 1, exploration.rows do
+        for col = 1, exploration.cols do
+            exploration.grid[row][col] = false
+        end
+    end
+    
+    -- Reset formation
+    formation.current = 1
+    formation.name = Config.formations.formations[1]
+    
+    -- Reset camera zoom
+    camera.zoom = Config.camera.zoom
+    camera.targetZoom = Config.camera.zoom
+    
+    -- Regenerate environment
+    Environment.generate()
     
     allies = {}
     corpses = {}  -- Clear corpses
@@ -849,10 +1170,35 @@ function love.load()
     love.graphics.setBackgroundColor(Colors.grass1)
     love.graphics.setLineStyle("smooth")
     
+    -- Load player sprites
+    playerSprites = Sprites.loadPlayerSprites("assets/main-player/")
+    player.sprites = playerSprites
+    
     -- Initialize player trail
     for i = 1, Config.visuals.trailLength do
         table.insert(player.trail, {x = player.x, y = player.y, alpha = 0})
     end
+    
+    -- Initialize exploration grid for fog of war
+    exploration.cols = math.ceil(Config.world.width / exploration.gridSize)
+    exploration.rows = math.ceil(Config.world.height / exploration.gridSize)
+    for row = 1, exploration.rows do
+        exploration.grid[row] = {}
+        for col = 1, exploration.cols do
+            exploration.grid[row][col] = false
+        end
+    end
+    
+    -- Initialize formation
+    formation.current = 1
+    formation.name = Config.formations.formations[1]
+    
+    -- Load and generate environment
+    Environment.load()
+    Environment.generate()
+    
+    -- Set environment reference for collision detection
+    World.setEnvironment(Environment)
     
     World.generateObstacles()
     spawnEnemies()
@@ -874,13 +1220,21 @@ function love.update(dt)
     Combat.updateProjectiles(dt, player, enemies, allies, game.time)
     Combat.updateAoeEffects(dt)
     
-    -- Camera
-    local targetCamX = player.x - w / 2
-    local targetCamY = player.y - h / 2
+    -- Update exploration (fog of war)
+    updateExploration()
+    
+    -- Smooth camera zoom
+    camera.zoom = camera.zoom + (camera.targetZoom - camera.zoom) * 5 * dt
+    
+    -- Camera position (accounting for zoom)
+    local viewW = w / camera.zoom
+    local viewH = h / camera.zoom
+    local targetCamX = player.x - viewW / 2
+    local targetCamY = player.y - viewH / 2
     camera.x = camera.x + (targetCamX - camera.x) * camera.smoothing * dt
     camera.y = camera.y + (targetCamY - camera.y) * camera.smoothing * dt
-    camera.x = Utils.clamp(camera.x, 0, Config.world.width - w)
-    camera.y = Utils.clamp(camera.y, 0, Config.world.height - h)
+    camera.x = Utils.clamp(camera.x, 0, math.max(0, Config.world.width - viewW))
+    camera.y = Utils.clamp(camera.y, 0, math.max(0, Config.world.height - viewH))
 end
 
 -- Draw a corpse (dead enemy waiting for revival)
@@ -964,14 +1318,21 @@ end
 
 function love.draw()
     local w, h = love.graphics.getDimensions()
+    local zoom = camera.zoom
     
     love.graphics.push()
-    love.graphics.translate(-camera.x, -camera.y)
+    -- Apply camera zoom centered on screen
+    love.graphics.translate(w / 2, h / 2)
+    love.graphics.scale(zoom, zoom)
+    love.graphics.translate(-w / 2 - camera.x, -h / 2 - camera.y)
     
     -- World
     World.drawBackground()
     World.drawGridLines()
     World.drawObstacles()
+    
+    -- Environment decorations (grass) - drawn before entities
+    Environment.drawDecorations()
     
     -- Attack range indicator
     if player.isAlive and Config.debug.showAttackRange then
@@ -1007,10 +1368,11 @@ function love.draw()
         end
     end
     
-    -- Player
-    if player.isAlive then
-        drawUnit(player, Colors.player, false)
-    end
+    -- Player (with sprite animation)
+    drawPlayer()
+    
+    -- Environment obstacles (trees, rocks) - drawn after entities for depth
+    Environment.drawObstacles()
     
     love.graphics.pop()
     
@@ -1032,6 +1394,29 @@ function love.keypressed(key)
             reviveCorpse(nearbyCorpse)
             nearbyCorpse = nil
         end
+    elseif key == Config.formations.cycleKey then
+        -- Cycle formation
+        cycleFormation()
+    elseif key == "=" or key == "+" or key == "kp+" then
+        -- Zoom in
+        camera.targetZoom = math.min(Config.camera.maxZoom, camera.targetZoom + Config.camera.zoomSpeed)
+    elseif key == "-" or key == "kp-" then
+        -- Zoom out
+        camera.targetZoom = math.max(Config.camera.minZoom, camera.targetZoom - Config.camera.zoomSpeed)
+    elseif key == "0" or key == "kp0" then
+        -- Reset zoom
+        camera.targetZoom = Config.camera.zoom
+    end
+end
+
+function love.wheelmoved(x, y)
+    -- Scroll wheel zoom
+    if y > 0 then
+        -- Scroll up - zoom in
+        camera.targetZoom = math.min(Config.camera.maxZoom, camera.targetZoom + Config.camera.zoomSpeed)
+    elseif y < 0 then
+        -- Scroll down - zoom out
+        camera.targetZoom = math.max(Config.camera.minZoom, camera.targetZoom - Config.camera.zoomSpeed)
     end
 end
 

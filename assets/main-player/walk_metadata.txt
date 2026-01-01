@@ -1,0 +1,8 @@
+-- Sprite sheet metadata for walk
+-- Generated from: walk.mp4
+frame_count = 16
+frame_width = 512
+frame_height = 768
+columns = 4
+rows = 4
+padding = 0

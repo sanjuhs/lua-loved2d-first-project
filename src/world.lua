@@ -10,6 +10,30 @@ local World = {}
 -- Obstacle storage
 World.obstacles = {}
 
+-- Reference to environment module (set by main.lua)
+World.environment = nil
+
+-- Set environment reference for collision checking
+function World.setEnvironment(env)
+    World.environment = env
+end
+
+-- Check collision with environment obstacles (trees, rocks)
+local function checkEnvironmentCollision(x, y, radius)
+    if not World.environment or not World.environment.obstacles then
+        return false
+    end
+    
+    for _, obs in ipairs(World.environment.obstacles) do
+        local obsY = obs.y - (obs.collisionRadius or 30) * 0.5
+        local dist = Utils.distance(x, y, obs.x, obsY)
+        if dist < radius + (obs.collisionRadius or 30) then
+            return true
+        end
+    end
+    return false
+end
+
 -- Obstacle patterns - edit this to change map layout!
 World.obstaclePatterns = {
     -- Scattered rocks/crates
@@ -122,13 +146,18 @@ function World.moveEntity(entity, dx, dy, dt)
     local newX = Utils.clamp(entity.x + moveX, cr, Config.world.width - cr)
     local newY = Utils.clamp(entity.y + moveY, cr, Config.world.height - cr)
     
-    -- Check combined movement
+    -- Check combined movement against world obstacles
     local canMove = true
     for _, obs in ipairs(World.obstacles) do
         if Utils.circleRectCollision(newX, newY, cr, obs.x, obs.y, obs.width, obs.height) then
             canMove = false
             break
         end
+    end
+    
+    -- Also check environment obstacles (trees, rocks)
+    if canMove and checkEnvironmentCollision(newX, newY, cr) then
+        canMove = false
     end
     
     if canMove then
@@ -144,6 +173,9 @@ function World.moveEntity(entity, dx, dy, dt)
                 break
             end
         end
+        if canMove and checkEnvironmentCollision(newX, entity.y, cr) then
+            canMove = false
+        end
         if canMove then entity.x = newX end
         
         -- Try Y only
@@ -154,6 +186,9 @@ function World.moveEntity(entity, dx, dy, dt)
                 canMove = false
                 break
             end
+        end
+        if canMove and checkEnvironmentCollision(entity.x, newY, cr) then
+            canMove = false
         end
         if canMove then entity.y = newY end
     end
